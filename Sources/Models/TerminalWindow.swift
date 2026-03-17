@@ -93,7 +93,7 @@ struct TerminalGroup: Identifiable, Equatable {
     let id: String
     let app: TerminalApp
     let windowTitle: String
-    let windowID: Int
+    let windowID: String
     var tabs: [TerminalTab]
 
     var displayName: String {

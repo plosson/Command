@@ -5,6 +5,7 @@ import Combine
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
+    private var commandPalette: CommandPaletteWindow!
     private let appState = AppState()
     private let scanner = TerminalScanner()
     private let summaryManager = SummaryManager()
@@ -24,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupStatusItem()
         setupPopover()
+        setupCommandPalette()
         setupHotkey()
         startScanning()
         summaryManager.start(appState: appState)
@@ -57,8 +59,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupHotkey() {
         hotkeyManager.register { [weak self] in
             DispatchQueue.main.async {
-                self?.togglePopover()
+                self?.toggleCommandPalette()
             }
+        }
+    }
+
+    private func setupCommandPalette() {
+        commandPalette = CommandPaletteWindow(
+            appState: appState,
+            summaryManager: summaryManager,
+            sessionStore: sessionStore,
+            hookServer: hookServer,
+            updateChecker: updateChecker
+        )
+    }
+
+    private func toggleCommandPalette() {
+        commandPalette.toggle()
+        if commandPalette.isVisible {
+            summaryManager.refreshIfNeeded()
         }
     }
 
@@ -115,69 +134,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             // Cache Claude session IDs and window frames
-            // Track assigned IDs as we go so two tabs in the same dir get different sessions
+            // Primary: match by TTY (reliable — captured by the emit script)
+            // Fallback: match by CWD (for sessions discovered before the first hook event)
             var assignedSessionIDs = Set<String>()
-            // First pass: collect session IDs that are confirmed by real hook events
-            for tab in allTabs {
-                if let sid = self.sessionStore.cachedClaudeSessionID(for: tab.id),
-                   let session = self.hookServer.sessions[sid],
-                   !session.isFileDiscovered {
-                    assignedSessionIDs.insert(sid)
-                }
-            }
             for group in groups {
-                // Window frame — one call per window, shared by all tabs in the group
                 let frame = SessionStore.captureWindowFrame(app: group.app, windowID: group.windowID)
                 for tab in group.tabs {
                     self.sessionStore.cacheWindowFrame(frame, for: tab.id)
                     if tab.isClaudeSession {
-                        // Re-discover if no cached ID or if cached ID is stale/unconfirmed
                         let existingSID = self.sessionStore.cachedClaudeSessionID(for: tab.id)
-                        let existingSession = existingSID.flatMap { self.hookServer.sessions[$0] }
-                        let isConfirmed = existingSession != nil && !existingSession!.isFileDiscovered
-                        let needsDiscovery = existingSID == nil || !isConfirmed
 
-                        if needsDiscovery {
-                            // Clear stale session ID
-                            if existingSID != nil {
-                                self.sessionStore.cacheClaudeSessionID(nil, for: tab.id)
-                            }
-                            // Primary: TTY-based discovery (1:1 mapping via process on this TTY)
-                            var sid: String? = nil
-                            if let discovered = self.summaryManager.contentReader.discoverClaudeSession(
-                                tty: tab.tty, excluding: assignedSessionIDs
-                            ) {
-                                // Validate: for fresh sessions (no --resume), the JSONL filename
-                                // is a DIFFERENT UUID from what Claude sends as session_id in hooks.
-                                // Only trust this ID if it was CONFIRMED by a real hook event
-                                // (not just file-discovered, which also uses JSONL filenames).
-                                if let hookSession = self.hookServer.sessions[discovered.sessionID],
-                                   !hookSession.isFileDiscovered {
-                                    sid = discovered.sessionID
-                                    Log.info("discovery: TTY match! sid=\(discovered.sessionID.prefix(8)) projectCwd=\(discovered.projectCwd)", category: "scan")
-                                } else {
-                                    let reason = self.hookServer.sessions[discovered.sessionID] != nil ? "file-discovered only" : "not in hookServer"
-                                    Log.info("discovery: TTY found sid=\(discovered.sessionID.prefix(8)) but \(reason) — discarding", category: "scan")
-                                }
-                                // Only use projectCwd if we don't have a real shell CWD yet
-                                // The shell's actual CWD (from lsof) is more accurate than session metadata
-                                if self.sessionStore.cachedDirectory(for: tab.id) == nil {
-                                    self.sessionStore.cacheDirectory(discovered.projectCwd, for: tab.id)
-                                }
-                            }
-                            // Fallback: hook server CWD match (less reliable, ambiguous with shared CWDs)
-                            if sid == nil, let cwd = self.sessionStore.cachedDirectory(for: tab.id) {
-                                sid = self.hookServer.sessionID(forCwd: cwd, excluding: assignedSessionIDs)
-                                if let sid {
-                                    Log.info("discovery: CWD fallback match sid=\(sid.prefix(8)) cwd=\(cwd)", category: "scan")
-                                }
-                            }
-                            if let sid {
-                                self.sessionStore.cacheClaudeSessionID(sid, for: tab.id)
-                                assignedSessionIDs.insert(sid)
-                            } else {
-                                Log.info("discovery: no match for tab=\(tab.id) tty=\(tab.tty ?? "nil")", category: "scan")
-                            }
+                        // Check if existing cached session is still valid
+                        if let sid = existingSID, self.hookServer.sessions[sid] != nil {
+                            assignedSessionIDs.insert(sid)
+                            continue
+                        }
+
+                        // Clear stale session ID
+                        if existingSID != nil {
+                            self.sessionStore.cacheClaudeSessionID(nil, for: tab.id)
+                        }
+
+                        // Primary: match by TTY from hook server
+                        var sid: String? = nil
+                        if let tty = tab.tty {
+                            sid = self.hookServer.sessionID(forTTY: tty)
+                        }
+
+                        // Fallback: match by CWD
+                        if sid == nil, let cwd = self.sessionStore.cachedDirectory(for: tab.id) {
+                            sid = self.hookServer.sessionID(forCwd: cwd, excluding: assignedSessionIDs)
+                        }
+
+                        if let sid {
+                            self.sessionStore.cacheClaudeSessionID(sid, for: tab.id)
+                            assignedSessionIDs.insert(sid)
                         }
                     }
                 }

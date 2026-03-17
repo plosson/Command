@@ -5,7 +5,7 @@ import AppKit
 final class ContentReader {
 
     /// Read the last N lines of terminal history
-    func readHistory(windowID: Int, tabIndex: Int, app: TerminalApp = .terminal, lineCount: Int = 100) -> String? {
+    func readHistory(windowID: String, tabIndex: Int, app: TerminalApp = .terminal, lineCount: Int = 100) -> String? {
         let asTabIndex = tabIndex + 1  // AppleScript is 1-based
 
         let script: String
@@ -14,7 +14,7 @@ final class ContentReader {
             script = """
             tell application "iTerm2"
                 repeat with w in windows
-                    if id of w is \(windowID) then
+                    if (id of w as text) is "\(windowID)" then
                         set s to current session of item \(asTabIndex) of tabs of w
                         return contents of s
                     end if

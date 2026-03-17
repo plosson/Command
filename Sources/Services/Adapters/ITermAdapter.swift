@@ -91,7 +91,7 @@ final class ITermAdapter {
                     id: key,
                     app: .iterm,
                     windowTitle: simplifyTitle(winName),
-                    windowID: Int(winID) ?? 0,
+                    windowID: winID,
                     tabs: [tab]
                 )
                 windowOrder.append(key)

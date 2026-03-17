@@ -97,7 +97,7 @@ final class TerminalAppAdapter {
                     id: key,
                     app: .terminal,
                     windowTitle: simplifyWindowTitle(winName),
-                    windowID: Int(winID) ?? 0,
+                    windowID: winID,
                     tabs: [tab]
                 )
                 windowOrder.append(key)

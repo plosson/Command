@@ -54,7 +54,7 @@ final class SummaryManager: ObservableObject {
             guard let self else { return }
 
             var updated = snapshot
-            var aiBatch: [(id: String, wid: Int, tidx: Int, content: String, narrative: String, title: String)] = []
+            var aiBatch: [(id: String, wid: String, tidx: Int, content: String, narrative: String, title: String)] = []
             var activeIDs = Set<String>()
 
             for group in groups {
@@ -137,7 +137,7 @@ final class SummaryManager: ObservableObject {
     // MARK: - AI Summary Generation
 
     private func generateAISummaries(
-        batch: [(id: String, wid: Int, tidx: Int, content: String, narrative: String, title: String)]
+        batch: [(id: String, wid: String, tidx: Int, content: String, narrative: String, title: String)]
     ) -> [(String, String)] {
         var prompt = """
         IMPORTANT: For each terminal, extract the ONE unique identifying detail — the specific project name, \

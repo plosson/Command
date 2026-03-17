@@ -79,7 +79,7 @@ final class SessionStore: ObservableObject {
     }
 
     /// Capture window bounds for a terminal window via AppleScript
-    static func captureWindowFrame(app: TerminalApp, windowID: Int) -> WindowFrame? {
+    static func captureWindowFrame(app: TerminalApp, windowID: String) -> WindowFrame? {
         let appName: String
         switch app {
         case .iterm: appName = "iTerm2"
@@ -89,7 +89,7 @@ final class SessionStore: ObservableObject {
         let script = """
         tell application "\(appName)"
             repeat with w in windows
-                if id of w is \(windowID) then
+                if (id of w as text) is "\(windowID)" then
                     set wBounds to bounds of w
                     return (item 1 of wBounds as text) & "," & (item 2 of wBounds as text) & "," & (item 3 of wBounds as text) & "," & (item 4 of wBounds as text)
                 end if
@@ -327,14 +327,14 @@ final class SessionStore: ObservableObject {
         closeTerminalWindow(app: group.app, windowID: group.windowID)
     }
 
-    private func closeTerminalWindow(app: TerminalApp, windowID: Int) {
+    private func closeTerminalWindow(app: TerminalApp, windowID: String) {
         let script: String
         switch app {
         case .iterm:
             script = """
             tell application "iTerm2"
                 repeat with w in windows
-                    if id of w is \(windowID) then
+                    if (id of w as text) is "\(windowID)" then
                         close w
                         return
                     end if
@@ -345,7 +345,7 @@ final class SessionStore: ObservableObject {
             script = """
             tell application "Terminal"
                 repeat with w in windows
-                    if id of w is \(windowID) then
+                    if (id of w as text) is "\(windowID)" then
                         close w saving no
                         return
                     end if

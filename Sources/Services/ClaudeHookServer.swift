@@ -1,9 +1,9 @@
 import Foundation
 import Network
 
-/// Lightweight HTTP server that receives Claude Code hook events
-/// Claude Code sends POST requests with JSON payloads for events like
-/// Stop, Notification, PreToolUse, SessionStart, SessionEnd
+/// Lightweight HTTP server that receives Claude Code hook events.
+/// Uses command hooks via an emit script that captures the TTY from the shell context,
+/// giving us a reliable 1:1 mapping between Claude sessions and terminal tabs.
 final class ClaudeHookServer: ObservableObject {
     private var listener: NWListener?
     private let port: UInt16
@@ -15,17 +15,24 @@ final class ClaudeHookServer: ObservableObject {
     private var pendingSessions: [String: ClaudeSession] = [:]
     private let lock = NSLock()
 
+    /// Path where the emit script is installed
+    private var emitScriptPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".claude/command-emit.sh").path
+    }
+
     init(port: UInt16 = 19220) {
         self.port = port
     }
 
     // MARK: - Hook Auto-Configuration
 
-    /// Ensure ~/.claude/settings.json has the HTTP hooks Command needs
+    /// Install command hooks and the emit script into ~/.claude/
     func ensureHooksConfigured() {
+        installEmitScript()
+
         let home = FileManager.default.homeDirectoryForCurrentUser
         let settingsURL = home.appendingPathComponent(".claude/settings.json")
-        let hookURL = "http://localhost:\(port)/claude-event"
 
         var root: [String: Any]
         if FileManager.default.fileExists(atPath: settingsURL.path) {
@@ -36,7 +43,6 @@ final class ClaudeHookServer: ObservableObject {
             }
             root = json
         } else {
-            // Create ~/.claude/ if needed
             let claudeDir = home.appendingPathComponent(".claude")
             try? FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
             root = [:]
@@ -44,16 +50,19 @@ final class ClaudeHookServer: ObservableObject {
 
         var hooks = root["hooks"] as? [String: Any] ?? [:]
         let requiredEvents = ["SessionStart", "SessionEnd", "Stop", "Notification", "PreToolUse"]
-        let commandHook: [String: Any] = ["type": "http", "url": hookURL]
         var changed = false
 
-        // Remove any stale command-type curl hooks pointing to our URL (from earlier migration)
+        // Remove legacy HTTP hooks pointing to our URL
+        let hookURL = "http://localhost:\(port)/claude-event"
         for event in requiredEvents {
             var entries = hooks[event] as? [[String: Any]] ?? []
             let beforeCount = entries.count
             entries.removeAll { entry in
                 guard let entryHooks = entry["hooks"] as? [[String: Any]] else { return false }
-                return entryHooks.contains { ($0["command"] as? String)?.contains(hookURL) == true }
+                return entryHooks.contains {
+                    ($0["url"] as? String) == hookURL ||
+                    ($0["command"] as? String)?.contains(hookURL) == true
+                }
             }
             if entries.count != beforeCount {
                 hooks[event] = entries
@@ -61,12 +70,17 @@ final class ClaudeHookServer: ObservableObject {
             }
         }
 
+        // Install command hooks via emit script
+        let commandHook: [String: Any] = [
+            "type": "command",
+            "command": "\(emitScriptPath) \(port)"
+        ]
+
         for event in requiredEvents {
             var entries = hooks[event] as? [[String: Any]] ?? []
-            // Check if our hook URL is already present in any entry
             let alreadyPresent = entries.contains { entry in
                 guard let entryHooks = entry["hooks"] as? [[String: Any]] else { return false }
-                return entryHooks.contains { ($0["url"] as? String) == hookURL }
+                return entryHooks.contains { ($0["command"] as? String)?.contains("command-emit.sh") == true }
             }
             if !alreadyPresent {
                 entries.append(["hooks": [commandHook]])
@@ -79,54 +93,83 @@ final class ClaudeHookServer: ObservableObject {
             root["hooks"] = hooks
             if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: settingsURL, options: .atomic)
-                print("[ClaudeHookServer] Auto-configured hooks in ~/.claude/settings.json")
+                print("[ClaudeHookServer] Auto-configured command hooks in ~/.claude/settings.json")
             }
         }
     }
 
-    /// Remove our hooks from ~/.claude/settings.json so Claude Code doesn't POST to a dead server
+    /// Remove our hooks and emit script from ~/.claude/
     func removeHooksConfiguration() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let settingsURL = home.appendingPathComponent(".claude/settings.json")
-        let hookURL = "http://localhost:\(port)/claude-event"
 
-        guard FileManager.default.fileExists(atPath: settingsURL.path),
-              let data = try? Data(contentsOf: settingsURL),
-              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
-        }
+        if FileManager.default.fileExists(atPath: settingsURL.path),
+           let data = try? Data(contentsOf: settingsURL),
+           var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
 
-        var hooks = root["hooks"] as? [String: Any] ?? [:]
-        let requiredEvents = ["SessionStart", "SessionEnd", "Stop", "Notification", "PreToolUse"]
-        var changed = false
+            var hooks = root["hooks"] as? [String: Any] ?? [:]
+            let requiredEvents = ["SessionStart", "SessionEnd", "Stop", "Notification", "PreToolUse"]
+            var changed = false
 
-        for event in requiredEvents {
-            var entries = hooks[event] as? [[String: Any]] ?? []
-            let beforeCount = entries.count
-            entries.removeAll { entry in
-                guard let entryHooks = entry["hooks"] as? [[String: Any]] else { return false }
-                return entryHooks.contains { ($0["url"] as? String) == hookURL }
+            for event in requiredEvents {
+                var entries = hooks[event] as? [[String: Any]] ?? []
+                let beforeCount = entries.count
+                entries.removeAll { entry in
+                    guard let entryHooks = entry["hooks"] as? [[String: Any]] else { return false }
+                    return entryHooks.contains { ($0["command"] as? String)?.contains("command-emit.sh") == true }
+                }
+                if entries.count != beforeCount {
+                    hooks[event] = entries.isEmpty ? nil : entries
+                    changed = true
+                }
             }
-            if entries.count != beforeCount {
-                hooks[event] = entries.isEmpty ? nil : entries
+
+            if hooks.values.allSatisfy({ ($0 as? [Any])?.isEmpty ?? true }) {
+                root.removeValue(forKey: "hooks")
                 changed = true
+            } else if changed {
+                root["hooks"] = hooks
+            }
+
+            if changed {
+                if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
+                    try? data.write(to: settingsURL, options: .atomic)
+                    print("[ClaudeHookServer] Removed hooks from ~/.claude/settings.json")
+                }
             }
         }
 
-        // Remove the hooks key entirely if empty
-        if hooks.values.allSatisfy({ ($0 as? [Any])?.isEmpty ?? true }) {
-            root.removeValue(forKey: "hooks")
-            changed = true
-        } else if changed {
-            root["hooks"] = hooks
-        }
+        // Remove the emit script
+        try? FileManager.default.removeItem(atPath: emitScriptPath)
+    }
 
-        if changed {
-            if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
-                try? data.write(to: settingsURL, options: .atomic)
-                print("[ClaudeHookServer] Removed hooks from ~/.claude/settings.json")
-            }
-        }
+    /// Install the emit script to ~/.claude/command-emit.sh
+    private func installEmitScript() {
+        let claudeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        try? FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+
+        // The emit script is bundled in the source; write it to disk
+        let script = """
+        #!/usr/bin/env bash
+        # Command hook emitter — captures TTY and forwards Claude Code hook events.
+        PORT="$1"
+        [ -z "$PORT" ] && exit 0
+        PAYLOAD="$(cat)"
+        TTY_DEVICE="$(tty 2>/dev/null || echo unknown)"
+        curl -s -o /dev/null \\
+          -X POST "http://127.0.0.1:${PORT}/claude-event" \\
+          -H 'Content-Type: application/json' \\
+          -H "X-Command-TTY: ${TTY_DEVICE}" \\
+          -d "$PAYLOAD" \\
+          --connect-timeout 2 \\
+          2>/dev/null || true
+        exit 0
+        """
+
+        let dest = URL(fileURLWithPath: emitScriptPath)
+        try? script.write(to: dest, atomically: true, encoding: .utf8)
+        // Make executable
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: emitScriptPath)
     }
 
     // MARK: - Lifecycle
@@ -226,19 +269,37 @@ final class ClaudeHookServer: ObservableObject {
             Log.error("processHTTPRequest: could not decode data as UTF-8", category: "hooks")
             return
         }
+
+        // Extract X-Command-TTY header
+        var tty: String? = nil
+        let headerSection: String
         let body: String
         if let range = request.range(of: "\r\n\r\n") {
+            headerSection = String(request[..<range.lowerBound])
             body = String(request[range.upperBound...])
         } else {
+            headerSection = ""
             body = request
         }
-        processEvent(body)
+
+        // Case-insensitive header search
+        for line in headerSection.components(separatedBy: "\r\n") {
+            if line.lowercased().hasPrefix("x-command-tty:") {
+                let value = String(line.dropFirst("x-command-tty:".count)).trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty && value != "unknown" {
+                    tty = value
+                }
+                break
+            }
+        }
+
+        processEvent(body, tty: tty)
     }
 
     // MARK: - Event Processing
 
     /// Process a hook event JSON string. Internal for testability.
-    func processEvent(_ jsonString: String) {
+    func processEvent(_ jsonString: String, tty: String? = nil) {
         guard let data = jsonString.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             Log.error("processEvent: failed to parse JSON", category: "hooks")
@@ -249,7 +310,7 @@ final class ClaudeHookServer: ObservableObject {
         let eventName = json["hook_event_name"] as? String ?? ""
         let cwd = json["cwd"] as? String ?? ""
 
-        Log.info("event: \(eventName) session=\(sessionID.prefix(8)) cwd=\(cwd.components(separatedBy: "/").suffix(2).joined(separator: "/"))", category: "hooks")
+        Log.info("event: \(eventName) session=\(sessionID.prefix(8)) tty=\(tty ?? "?") cwd=\(cwd.components(separatedBy: "/").suffix(2).joined(separator: "/"))", category: "hooks")
 
         lock.lock()
 
@@ -294,14 +355,15 @@ final class ClaudeHookServer: ObservableObject {
             return
 
         default:
-            // Unknown event — don't clear isFileDiscovered or update session
             lock.unlock()
             return
         }
 
         session.cwd = cwd
         session.lastUpdated = Date()
-        session.isFileDiscovered = false  // Confirmed via real hook event
+        session.isFileDiscovered = false
+        // Set TTY from the emit script header (only on first event, don't overwrite with nil)
+        if let tty { session.tty = tty }
         pendingSessions[sessionID] = session
         let snapshot = pendingSessions
         lock.unlock()
@@ -317,11 +379,10 @@ final class ClaudeHookServer: ObservableObject {
             guard let self else { return }
             guard let psOutput = self.shell("ps -eo pid,args | grep -E '\\bclaude\\b' | grep -v grep | grep -v Claude.app") else { return }
 
-            var discovered: [(sessionID: String, cwd: String)] = []
+            var discovered: [(sessionID: String, cwd: String, tty: String?)] = []
 
             for line in psOutput.split(separator: "\n") {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                // Extract PID (first token)
                 let parts = trimmed.split(separator: " ", maxSplits: 1)
                 guard let pid = parts.first.flatMap({ Int($0) }) else { continue }
 
@@ -329,12 +390,14 @@ final class ClaudeHookServer: ObservableObject {
                 guard let cwd = self.shell("lsof -a -d cwd -p \(pid) -Fn 2>/dev/null | grep '^n/' | head -1 | sed 's/^n//'")?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !cwd.isEmpty else { continue }
 
-                // Map CWD to Claude project directory
+                // Get TTY of the claude process
+                let tty = self.shell("ps -o tty= -p \(pid)")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fullTTY = tty.flatMap { $0.isEmpty || $0 == "??" ? nil : "/dev/\($0)" }
+
                 let encodedPath = cwd.replacingOccurrences(of: "/", with: "-")
                 let projectDir = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent(".claude/projects/\(encodedPath)")
 
-                // Find most recently modified .jsonl = active session
                 guard let contents = try? FileManager.default.contentsOfDirectory(
                     at: projectDir, includingPropertiesForKeys: [.contentModificationDateKey]
                 ) else { continue }
@@ -346,23 +409,22 @@ final class ClaudeHookServer: ObservableObject {
                 }.sorted { $0.1 > $1.1 }
 
                 guard let mostRecent = sorted.first,
-                      // Only consider files modified in the last 30 minutes as "active"
                       Date().timeIntervalSince(mostRecent.1) < 1800 else { continue }
 
                 let sessionID = mostRecent.0.deletingPathExtension().lastPathComponent
-                discovered.append((sessionID: sessionID, cwd: cwd))
+                discovered.append((sessionID: sessionID, cwd: cwd, tty: fullTTY))
             }
 
             guard !discovered.isEmpty else { return }
 
             self.lock.lock()
             for entry in discovered {
-                // Don't overwrite sessions already registered via hooks
                 if self.pendingSessions[entry.sessionID] == nil {
                     self.pendingSessions[entry.sessionID] = ClaudeSession(
                         sessionID: entry.sessionID,
                         cwd: entry.cwd,
                         state: .waitingForUser,
+                        tty: entry.tty,
                         isFileDiscovered: true
                     )
                 }
@@ -390,21 +452,26 @@ final class ClaudeHookServer: ObservableObject {
 
     // MARK: - Query
 
-    /// Normalize path for comparison (strip trailing slash, expand /private prefix)
-    /// Does NOT resolve symlinks to avoid triggering macOS TCC prompts
     private func normalizePath(_ path: String) -> String {
         var p = path
         while p.hasSuffix("/") && p.count > 1 { p.removeLast() }
-        // Handle macOS /tmp → /private/tmp equivalence without filesystem access
         if p == "/tmp" || p.hasPrefix("/tmp/") {
             p = "/private" + p
         }
         return p
     }
 
-    /// Find the most recent Claude session for a given working directory
-    /// Only returns sessions confirmed by real hook events (not file-discovered)
-    /// Note: `sessions` is only written on main thread, so no lock needed when reading from main thread
+    /// Find session by TTY — the primary, reliable matching method
+    func session(forTTY tty: String) -> ClaudeSession? {
+        sessions.values.first { $0.tty == tty }
+    }
+
+    /// Find session ID by TTY
+    func sessionID(forTTY tty: String) -> String? {
+        session(forTTY: tty)?.sessionID
+    }
+
+    /// Find session by CWD (fallback when TTY is unavailable)
     func sessionID(forCwd cwd: String, excluding: Set<String> = []) -> String? {
         let normalized = normalizePath(cwd)
         return sessions.values
@@ -448,8 +515,9 @@ struct ClaudeSession {
     var state: ClaudeState
     var lastEvent: String = ""
     var lastUpdated: Date = Date()
+    /// The TTY device (e.g. "/dev/ttys003") captured by the emit script
+    var tty: String? = nil
     /// True if this session was discovered via file-based scanning (not from a real hook event).
-    /// File-discovered sessions may have wrong IDs (JSONL filename ≠ hook session_id for fresh sessions).
     var isFileDiscovered: Bool = false
 }
 

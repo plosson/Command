@@ -5,6 +5,7 @@ import Combine
 final class TerminalScanner {
     private let terminalAdapter = TerminalAppAdapter()
     private let itermAdapter = ITermAdapter()
+    private let ghosttyAdapter = GhosttyAdapter()
     private var timer: Timer?
 
     /// Scan all terminal apps and return grouped results
@@ -17,7 +18,10 @@ final class TerminalScanner {
         // iTerm2
         groups.append(contentsOf: itermAdapter.scan())
 
-        // TODO: Kitty, Ghostty, Warp adapters
+        // Ghostty
+        groups.append(contentsOf: ghosttyAdapter.scan())
+
+        // TODO: Kitty, Warp adapters
 
         return groups
     }

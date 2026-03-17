@@ -345,6 +345,43 @@ final class ClaudeHookServerTests: XCTestCase {
         XCTAssertEqual(session?.state, .waitingForUser)
     }
 
+    // MARK: - TTY Matching
+
+    func testTTYStoredFromEvent() {
+        server.processEvent(event("SessionStart", session: "s1"), tty: "/dev/ttys003")
+        flushMainQueue()
+
+        let session = server.sessions["s1"]
+        XCTAssertEqual(session?.tty, "/dev/ttys003")
+    }
+
+    func testSessionIDForTTY() {
+        server.processEvent(event("PreToolUse", session: "s1"), tty: "/dev/ttys003")
+        server.processEvent(event("PreToolUse", session: "s2"), tty: "/dev/ttys007")
+        flushMainQueue()
+
+        XCTAssertEqual(server.sessionID(forTTY: "/dev/ttys003"), "s1")
+        XCTAssertEqual(server.sessionID(forTTY: "/dev/ttys007"), "s2")
+        XCTAssertNil(server.sessionID(forTTY: "/dev/ttys999"))
+    }
+
+    func testTTYNotOverwrittenByNil() {
+        server.processEvent(event("SessionStart", session: "s1"), tty: "/dev/ttys003")
+        server.processEvent(event("PreToolUse", session: "s1"))  // no tty
+        flushMainQueue()
+
+        XCTAssertEqual(server.sessions["s1"]?.tty, "/dev/ttys003")
+    }
+
+    func testTwoSessionsSameCwdDifferentTTY() {
+        server.processEvent(event("PreToolUse", session: "s1", cwd: "/same/dir"), tty: "/dev/ttys001")
+        server.processEvent(event("PreToolUse", session: "s2", cwd: "/same/dir"), tty: "/dev/ttys002")
+        flushMainQueue()
+
+        XCTAssertEqual(server.sessionID(forTTY: "/dev/ttys001"), "s1")
+        XCTAssertEqual(server.sessionID(forTTY: "/dev/ttys002"), "s2")
+    }
+
     // MARK: - Hook Configuration Cleanup
 
     func testRemoveHooksConfigurationCleansUpSettings() throws {
