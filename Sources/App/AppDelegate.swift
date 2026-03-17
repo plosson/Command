@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scanner.stopPolling()
         summaryManager.stop()
         hookServer.stop()
+        hookServer.removeHooksConfiguration()
         hotkeyManager.unregister()
     }
 

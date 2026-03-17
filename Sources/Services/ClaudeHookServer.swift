@@ -84,6 +84,51 @@ final class ClaudeHookServer: ObservableObject {
         }
     }
 
+    /// Remove our hooks from ~/.claude/settings.json so Claude Code doesn't POST to a dead server
+    func removeHooksConfiguration() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let settingsURL = home.appendingPathComponent(".claude/settings.json")
+        let hookURL = "http://localhost:\(port)/claude-event"
+
+        guard FileManager.default.fileExists(atPath: settingsURL.path),
+              let data = try? Data(contentsOf: settingsURL),
+              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+
+        var hooks = root["hooks"] as? [String: Any] ?? [:]
+        let requiredEvents = ["SessionStart", "SessionEnd", "Stop", "Notification", "PreToolUse"]
+        var changed = false
+
+        for event in requiredEvents {
+            var entries = hooks[event] as? [[String: Any]] ?? []
+            let beforeCount = entries.count
+            entries.removeAll { entry in
+                guard let entryHooks = entry["hooks"] as? [[String: Any]] else { return false }
+                return entryHooks.contains { ($0["url"] as? String) == hookURL }
+            }
+            if entries.count != beforeCount {
+                hooks[event] = entries.isEmpty ? nil : entries
+                changed = true
+            }
+        }
+
+        // Remove the hooks key entirely if empty
+        if hooks.values.allSatisfy({ ($0 as? [Any])?.isEmpty ?? true }) {
+            root.removeValue(forKey: "hooks")
+            changed = true
+        } else if changed {
+            root["hooks"] = hooks
+        }
+
+        if changed {
+            if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: settingsURL, options: .atomic)
+                print("[ClaudeHookServer] Removed hooks from ~/.claude/settings.json")
+            }
+        }
+    }
+
     // MARK: - Lifecycle
 
     func start() {

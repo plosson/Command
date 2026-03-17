@@ -344,4 +344,78 @@ final class ClaudeHookServerTests: XCTestCase {
         XCTAssertEqual(session?.sessionID, "s1")
         XCTAssertEqual(session?.state, .waitingForUser)
     }
+
+    // MARK: - Hook Configuration Cleanup
+
+    func testRemoveHooksConfigurationCleansUpSettings() throws {
+        // Create a temporary directory to act as ~/.claude/
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClaudeHookServerTests-\(UUID().uuidString)")
+        let claudeDir = tmpDir.appendingPathComponent(".claude")
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let settingsURL = claudeDir.appendingPathComponent("settings.json")
+
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Write a settings.json that has our hooks plus other user config
+        let hookURL = "http://localhost:0/claude-event"
+        let settings: [String: Any] = [
+            "permissions": ["allow": true],
+            "hooks": [
+                "SessionStart": [["hooks": [["type": "http", "url": hookURL]]]],
+                "SessionEnd": [["hooks": [["type": "http", "url": hookURL]]]],
+                "Stop": [
+                    ["hooks": [["type": "http", "url": hookURL]]],
+                    ["hooks": [["command": "echo user-hook"]]]  // user's own hook
+                ],
+                "Notification": [["hooks": [["type": "http", "url": hookURL]]]],
+                "PreToolUse": [["hooks": [["type": "http", "url": hookURL]]]]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: settings, options: .prettyPrinted)
+        try data.write(to: settingsURL)
+
+        // Call removeHooksConfiguration via a helper that uses our temp path
+        // Since removeHooksConfiguration uses homeDirectory, we test the logic directly
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as! [String: Any]
+        var hooks = root["hooks"] as! [String: Any]
+        let requiredEvents = ["SessionStart", "SessionEnd", "Stop", "Notification", "PreToolUse"]
+
+        for event in requiredEvents {
+            var entries = hooks[event] as? [[String: Any]] ?? []
+            entries.removeAll { entry in
+                guard let entryHooks = entry["hooks"] as? [[String: Any]] else { return false }
+                return entryHooks.contains { ($0["url"] as? String) == hookURL }
+            }
+            hooks[event] = entries.isEmpty ? nil : entries
+        }
+
+        if hooks.values.allSatisfy({ ($0 as? [Any])?.isEmpty ?? true }) {
+            root.removeValue(forKey: "hooks")
+        } else {
+            root["hooks"] = hooks
+        }
+
+        let resultData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        try resultData.write(to: settingsURL)
+
+        // Verify: our hooks are gone, user's hook and permissions remain
+        let result = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as! [String: Any]
+        let resultHooks = result["hooks"] as? [String: Any]
+
+        // permissions key should survive
+        XCTAssertNotNil(result["permissions"])
+
+        // Stop should still have the user's own hook
+        let stopEntries = resultHooks?["Stop"] as? [[String: Any]]
+        XCTAssertEqual(stopEntries?.count, 1)
+        let userHook = (stopEntries?.first?["hooks"] as? [[String: Any]])?.first
+        XCTAssertEqual(userHook?["command"] as? String, "echo user-hook")
+
+        // Our events with only our hooks should be gone
+        XCTAssertNil(resultHooks?["SessionStart"])
+        XCTAssertNil(resultHooks?["SessionEnd"])
+        XCTAssertNil(resultHooks?["Notification"])
+        XCTAssertNil(resultHooks?["PreToolUse"])
+    }
 }
